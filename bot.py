@@ -2,12 +2,11 @@ import asyncio
 import hashlib
 import logging
 import os
-import re
 import threading
 import time
 from urllib.parse import unquote, urlparse
 import aiohttp
-from flask import Flask, Response, request
+from flask import Flask, Response, render_template_string, request
 
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
@@ -25,7 +24,7 @@ PORT = int(os.environ.get("PORT", "10000"))
 BASE_URL = (
     os.environ.get("BASE_URL")
     or os.environ.get("RENDER_EXTERNAL_URL")
-    or f"http://0.0.0.0:{PORT}"
+    or f"https://render-video-bot-4.onrender.com"
 ).rstrip("/")
 
 if not API_ID_RAW.isdigit() or not API_HASH or not BOT_TOKEN:
@@ -33,11 +32,64 @@ if not API_ID_RAW.isdigit() or not API_HASH or not BOT_TOKEN:
 
 API_ID = int(API_ID_RAW)
 
-# token -> {"url": str, "filename": str, "created_at": float}
 STREAM_LINKS = {}
-LINK_TTL_SECONDS = 6 * 3600  # 6 hours
+LINK_TTL_SECONDS = 6 * 3600
 
 web_app = Flask(__name__)
+
+WATCH_HTML = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{ filename }}</title>
+  <style>
+    body {
+      margin: 0;
+      background: #0d0f14;
+      color: #ffffff;
+      font-family: Arial, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      padding: 16px;
+      box-sizing: border-box;
+    }
+    .box {
+      width: 100%;
+      max-width: 900px;
+    }
+    video {
+      width: 100%;
+      max-height: 75vh;
+      background: #000;
+      border-radius: 10px;
+    }
+    .meta {
+      margin-top: 12px;
+      font-size: 14px;
+      word-break: break-all;
+      color: #cfd6e4;
+    }
+    a {
+      color: #58a6ff;
+    }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <video controls autoplay playsinline preload="metadata" src="{{ stream_url }}"></video>
+    <div class="meta">
+      <div><strong>File:</strong> {{ filename }}</div>
+      <div style="margin-top:6px;"><strong>Direct Stream URL:</strong> <a href="{{ stream_url }}">{{ stream_url }}</a></div>
+    </div>
+  </div>
+</body>
+</html>
+"""
 
 
 def cleanup_expired_links():
@@ -62,10 +114,12 @@ def create_stream_token(url: str, filename: str) -> str:
 def get_filename_from_url(url: str) -> str:
     parsed = urlparse(url)
     name = os.path.basename(unquote(parsed.path))
-    return name if name else "video_stream.mp4"
+    if not name or "." not in name:
+        return "video.mp4"
+    return name
 
 
-def guess_content_type(filename: str, fallback: str = "video/mp4") -> str:
+def guess_content_type(filename: str) -> str:
     lower = filename.lower()
     if lower.endswith(".mkv"):
         return "video/x-matroska"
@@ -75,9 +129,7 @@ def guess_content_type(filename: str, fallback: str = "video/mp4") -> str:
         return "video/x-msvideo"
     if lower.endswith(".mov"):
         return "video/quicktime"
-    if lower.endswith(".mp4"):
-        return "video/mp4"
-    return fallback if fallback else "application/octet-stream"
+    return "video/mp4"
 
 
 @web_app.route("/")
@@ -85,8 +137,21 @@ def home():
     return "Stream Link Bot is running", 200
 
 
+@web_app.route("/watch/<token>")
+def watch_video(token: str):
+    cleanup_expired_links()
+    item = STREAM_LINKS.get(token)
+    if not item:
+        return "Stream link invalid ya expire ho chuka hai.", 404
+
+    filename = item["filename"]
+    stream_url = f"{BASE_URL}/stream/{token}/{filename}"
+    return render_template_string(WATCH_HTML, filename=filename, stream_url=stream_url)
+
+
 @web_app.route("/stream/<token>", methods=["GET", "HEAD"])
-def stream_video(token: str):
+@web_app.route("/stream/<token>/<path:subpath>", methods=["GET", "HEAD"])
+def stream_video(token: str, subpath: str = ""):
     cleanup_expired_links()
     item = STREAM_LINKS.get(token)
     if not item:
@@ -94,55 +159,39 @@ def stream_video(token: str):
 
     target_url = item["url"]
     filename = item["filename"]
+    content_type = guess_content_type(filename)
 
     req_headers = {"User-Agent": "Mozilla/5.0"}
     if "Range" in request.headers:
         req_headers["Range"] = request.headers["Range"]
 
-    async def open_upstream(is_head: bool = False):
-        timeout = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=120)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            method_coro = session.head(target_url, headers=req_headers, allow_redirects=True) if is_head else session.get(target_url, headers=req_headers, allow_redirects=True)
-            async with method_coro as resp:
-                resp_headers = {}
-                for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
-                    if h in resp.headers:
-                        resp_headers[h] = resp.headers[h]
-                if "Content-Type" not in resp_headers:
-                    resp_headers["Content-Type"] = guess_content_type(filename)
-                resp_headers["Accept-Ranges"] = resp_headers.get("Accept-Ranges", "bytes")
-                resp_headers["Content-Disposition"] = f'inline; filename="{filename}"'
-
-                if is_head:
-                    return resp.status, resp_headers, b""
-
-                chunks = []
-                async for chunk in resp.content.iter_chunked(512 * 1024):
-                    if chunk:
-                        chunks.append(chunk)
-                return resp.status, resp_headers, b"".join(chunks)
-
-    # Note: Buffering whole file in memory is avoided by streaming chunks via generator below.
-    def generate_stream():
-        fut = asyncio.run_coroutine_threadsafe(_stream_generator(), loop)
-        gen = fut.result()
-        while True:
-            chunk = asyncio.run_coroutine_threadsafe(_next_chunk(gen), loop).result()
-            if chunk is None:
-                break
-            yield chunk
-
-    async def _stream_generator():
+    async def probe_and_prepare():
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=120)
         session = aiohttp.ClientSession(timeout=timeout)
-        resp = await session.get(target_url, headers=req_headers, allow_redirects=True)
-        return session, resp, resp.content.iter_chunked(512 * 1024)
+        method = session.head if request.method == "HEAD" else session.get
+        resp = await method(target_url, headers=req_headers, allow_redirects=True)
+        out_headers = {"Content-Type": content_type}
+        for h in ("Content-Length", "Content-Range", "Accept-Ranges"):
+            if h in resp.headers:
+                out_headers[h] = resp.headers[h]
+        out_headers["Accept-Ranges"] = out_headers.get("Accept-Ranges", "bytes")
+        out_headers["Content-Disposition"] = f'inline; filename="{filename}"'
+        if request.method == "HEAD":
+            status = resp.status
+            resp.release()
+            await session.close()
+            return status, out_headers, None
+        return resp.status, out_headers, (session, resp, resp.content.iter_chunked(512 * 1024))
+
+    status_code, headers_out, stream_state = asyncio.run_coroutine_threadsafe(probe_and_prepare(), loop).result()
+
+    if request.method == "HEAD" or stream_state is None:
+        return Response(status=status_code, headers=headers_out)
 
     async def _next_chunk(state):
         session, resp, iterator = state
         try:
-            chunk = await iterator.__anext__()
-            return chunk
+            return await iterator.__anext__()
         except StopAsyncIteration:
             try:
                 resp.release()
@@ -158,26 +207,13 @@ def stream_video(token: str):
                 pass
             return None
 
-    if request.method == "HEAD":
-        status, headers_out, _ = asyncio.run_coroutine_threadsafe(open_upstream(is_head=True), loop).result()
-        return Response(status=status, headers=headers_out)
+    def generate_stream():
+        while True:
+            chunk = asyncio.run_coroutine_threadsafe(_next_chunk(stream_state), loop).result()
+            if chunk is None:
+                break
+            yield chunk
 
-    # Probe initial headers quickly
-    async def probe_headers():
-        timeout = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=60)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(target_url, headers=req_headers, allow_redirects=True) as resp:
-                out = {}
-                for h in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
-                    if h in resp.headers:
-                        out[h] = resp.headers[h]
-                if "Content-Type" not in out:
-                    out["Content-Type"] = guess_content_type(filename)
-                out["Accept-Ranges"] = out.get("Accept-Ranges", "bytes")
-                out["Content-Disposition"] = f'inline; filename="{filename}"'
-                return resp.status, out
-
-    status_code, headers_out = asyncio.run_coroutine_threadsafe(probe_headers(), loop).result()
     return Response(generate_stream(), status=status_code, headers=headers_out)
 
 
@@ -200,7 +236,7 @@ async def start_cmd(client, message):
     await message.reply_text(
         f"👋 Namaste **{user_name}**!\n\n"
         "🔗 **Download Link to Streaming Link Bot**\n"
-        "Mujhe koi bhi direct download link bhejein, main uska **streaming link** bana kar de dunga."
+        "Mujhe koi bhi direct download link bhejein, main uska **watch/streaming link** bana kar de dunga."
     )
 
 
@@ -213,13 +249,14 @@ async def handle_link(client, message):
 
     filename = get_filename_from_url(url)
     token = create_stream_token(url, filename)
-    stream_url = f"{BASE_URL}/stream/{token}"
+    watch_url = f"{BASE_URL}/watch/{token}"
+    stream_url = f"{BASE_URL}/stream/{token}/{filename}"
 
     await message.reply_text(
         f"🎬 **Streaming Link Taiyar Hai!**\n\n"
         f"📄 **File:** `{filename}`\n"
-        f"🔗 **Stream Link:** `{stream_url}`\n\n"
-        "Is link ko browser ya VLC / MX Player (Network Stream) mein open karke chala sakte hain."
+        f"▶️ **Watch in Browser:** `{watch_url}`\n"
+        f"🔗 **Direct Stream (VLC/MX):** `{stream_url}`"
     )
 
 
