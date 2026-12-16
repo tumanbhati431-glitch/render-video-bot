@@ -155,5 +155,98 @@ async def download_parallel(session, url, file_path, total_size, status_msg, fil
             await asyncio.sleep(6)
             if is_cancelled():
                 return
-            async with lock
-    
+            async with lock:
+                done = sum(downloaded_parts)
+                now = time.time()
+                if now - last_edit >= 5:
+                    last_edit = now
+                    elapsed = max(now - dl_start, 0.1)
+                    speed = format_size(int(done / elapsed)) + "/s"
+                    pct = min((done / total_size) * 100, 100.0)
+                    text = (
+                        f"⬇️ **Downloading ({parts}x Fast)...**\n"
+                        f"📄 `{filename}`\n"
+                        f"[{make_bar(pct)}] **{pct:.1f}%**\n"
+                        f"📦 {format_size(done)} / {format_size(total_size)} | ⚡ {speed}"
+                    )
+                    try:
+                        await status_msg.edit_text(text, reply_markup=markup)
+                    except Exception:
+                        pass
+
+    reporter_task = asyncio.create_task(progress_reporter())
+    try:
+        await asyncio.gather(*(fetch_part(idx, s, e, p) for (idx, s, e), p in zip(ranges, part_files)))
+        if is_cancelled():
+            raise TaskCancelled()
+
+        with open(file_path, "wb", buffering=4 * 1024 * 1024) as out_f:
+            for p_path in part_files:
+                if is_cancelled():
+                    raise TaskCancelled()
+                with open(p_path, "rb", buffering=4 * 1024 * 1024) as in_f:
+                    while True:
+                        buf = in_f.read(4 * 1024 * 1024)
+                        if not buf:
+                            break
+                        out_f.write(buf)
+    finally:
+        reporter_task.cancel()
+        try:
+            await reporter_task
+        except asyncio.CancelledError:
+            pass
+        for p_path in part_files:
+            if os.path.exists(p_path):
+                try:
+                    os.remove(p_path)
+                except Exception:
+                    pass
+
+
+@app.on_message(filters.command("start"))
+async def start_cmd(client, message):
+    user_name = message.from_user.first_name if message.from_user else "User"
+    welcome_text = (
+        f"👋 Namaste **{user_name}**!\n\n"
+        "🎬 **Welcome to URL to Video Bot!**\n"
+        "Mujhe koi bhi direct video link bhejein, main use download karke thumbnail ke saath Telegram par video file bhej dunga."
+    )
+    await message.reply_text(welcome_text)
+
+
+@app.on_callback_query(filters.regex(r"^cancel:(.+)$"))
+async def cancel_callback(client, callback_query):
+    task_id = callback_query.matches[0].group(1)
+    if task_id in ACTIVE_TASKS:
+        ACTIVE_TASKS[task_id]["cancelled"] = True
+        await callback_query.answer("Process cancel kiya ja raha hai...", show_alert=False)
+    else:
+        await callback_query.answer("Yeh process pehle hi khatam ya cancel ho chuka hai.", show_alert=True)
+
+
+@app.on_message(filters.private & filters.text & ~filters.command("start"))
+async def handle_link(client, message):
+    url = message.text.strip()
+    if not url.startswith(("http://", "https://")):
+        await message.reply_text("Kirpya sahi http/https video link bhejein.")
+        return
+
+    task_id = f"{message.chat.id}_{message.id}"
+    ACTIVE_TASKS[task_id] = {"cancelled": False}
+    markup = get_cancel_markup(task_id)
+
+    status_msg = await message.reply_text(
+        "⬇️ Link check karke download shuru ho raha hai...",
+        reply_markup=markup,
+    )
+    file_path = None
+
+    def is_cancelled() -> bool:
+        return ACTIVE_TASKS.get(task_id, {}).get("cancelled", False)
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=180)
+        connector = aiohttp.TCPConnector(limit=0, ttl_dns_cache=300)
+        headers = {"User-Agent": "Mozilla/5.0
+                        
