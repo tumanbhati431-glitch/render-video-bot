@@ -79,18 +79,4 @@ def format_progress_text(title: str, current: int, total: int, start_ts: float) 
         f"{title}\n\n"
         f"`[{bar}]` **{pct:.2f}%**\n"
         f"⇨ **{cur_mb:.1f} MB** of **{tot_mb:.1f} MB**\n"
-        f"⇨ **Speed:** {speed_kbps:.1f} KB/s\n"
-        f"⇨ **Time Left:** {mins}m, {secs}s"
-    )
-
-
-def prepare_thumbnail(thumb_path: str):
-    if os.path.exists(DEFAULT_THUMB_FILE) and os.path.getsize(DEFAULT_THUMB_FILE) > 0:
-        return DEFAULT_THUMB_FILE
-
-    if not THUMB_URL:
-        return None
-
-    try:
-        resp = requests.get(THUMB_URL, timeout=30, headers={"
-                                                            
+        f"⇨ **Speed
