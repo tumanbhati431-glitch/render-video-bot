@@ -13,15 +13,15 @@ from pyrogram import Client, filters
 
 API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
-STRING_SESSION = os.environ.get("STRING_SESSION", "").strip()
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 THUMB_URL = os.environ.get("THUMB_URL", "").strip()
-MAX_BYTES = 3 * 1024 ** 3  # 3 GB limit (requires Telegram Premium user session)
+MAX_BYTES = 2 * 1024 ** 3  # 2 GB limit (standard Telegram Bot API limit)
 
 app = Client(
     name="verified_video_bot",
     api_id=API_ID,
     api_hash=API_HASH,
-    session_string=STRING_SESSION,
+    bot_token=BOT_TOKEN,
     in_memory=True,
 )
 
@@ -88,7 +88,7 @@ def download_and_verify(url: str, output_path: str):
                     continue
                 downloaded += len(chunk)
                 if downloaded > MAX_BYTES:
-                    raise ValueError("File size 3GB limit se zyada hai.")
+                    raise ValueError("File size 2GB bot limit se zyada hai.")
                 sha256.update(chunk)
                 f.write(chunk)
 
@@ -102,7 +102,7 @@ def download_and_verify(url: str, output_path: str):
 async def start_cmd(client, message):
     await message.reply_text(
         "Mujhe direct video download link bhejein. "
-        "Main file download karke uska size aur SHA-256 verify karunga, phir thumbnail ke saath Telegram par video bhejunga (3GB tak)."
+        "Main file download karke uska size aur SHA-256 verify karunga, phir thumbnail ke saath Telegram par video bhejunga (2GB tak)."
     )
 
 
@@ -118,85 +118,4 @@ async def handle_link(client, message):
 
     try:
         total_bytes, file_hash = download_and_verify(url, file_path)
-        size_gb = total_bytes / (1024 ** 3)
-        thumb_to_use = prepare_thumbnail(temp_thumb)
-
-        await safe_edit(
-            status,
-            f"✅ File verify ho gayi ({size_gb:.2f} GB). Telegram par upload shuru ho raha hai...",
-        )
-
-        start_time = time.time()
-        last_edit = 0.0
-        last_pct = -1.0
-
-        async def upload_progress(current, total):
-            nonlocal last_edit, last_pct
-            if total <= 0:
-                return
-            now = time.time()
-            pct = (current / total) * 100
-
-            if (now - last_edit < 6 and pct - last_pct < 5) and pct < 100:
-                return
-
-            last_edit = now
-            last_pct = pct
-
-            elapsed = max(now - start_time, 0.1)
-            speed_kbps = (current / 1024) / elapsed
-            remaining_bytes = max(total - current, 0)
-            eta_sec = int(remaining_bytes / max(current / elapsed, 1))
-            mins, secs = divmod(eta_sec, 60)
-
-            cur_mb = current / (1024 ** 2)
-            tot_mb = total / (1024 ** 2)
-            bar = make_bar(pct)
-
-            text = (
-                f"📤 **Uploading...**\n\n"
-                f"`[{bar}]` **{pct:.2f}%**\n"
-                f"⇨ **{cur_mb:.1f} MB** of **{tot_mb:.1f} MB**\n"
-                f"⇨ **Speed:** {speed_kbps:.1f} KB/s\n"
-                f"⇨ **Time Left:** {mins}m, {secs}s"
-            )
-            await safe_edit(status, text)
-
-        caption = (
-            f"🎬 **Verified Video File**\n"
-            f"📦 **Size:** {total_bytes:,} bytes ({size_gb:.2f} GB)\n"
-            f"🔐 **SHA-256:** `{file_hash[:16]}...`"
-        )
-
-        await client.send_video(
-            chat_id=message.chat.id,
-            video=file_path,
-            thumb=thumb_to_use,
-            caption=caption,
-            supports_streaming=True,
-            progress=upload_progress,
-        )
-        try:
-            await status.delete()
-        except Exception:
-            pass
-
-    except Exception as e:
-        await safe_edit(status, f"❌ Verification/Upload failed: {str(e)[:200]}")
-
-    finally:
-        for path in (file_path, temp_thumb):
-            if path and os.path.exists(path):
-                try:
-                    os.remove(path)
-                except Exception:
-                    pass
-
-
-def main():
-    threading.Thread(target=run_web, daemon=True).start()
-    app.run()
-
-
-if __name__ == "__main__":
-    main()
+        size_gb = total_bytes / (1
