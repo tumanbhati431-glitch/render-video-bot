@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import threading
@@ -24,7 +25,7 @@ PORT = int(os.environ.get("PORT", "10000"))
 BASE_URL = (
     os.environ.get("BASE_URL")
     or os.environ.get("RENDER_EXTERNAL_URL")
-    or f"https://render-video-bot-4.onrender.com"
+    or "https://render-video-bot-4.onrender.com"
 ).rstrip("/")
 
 if not API_ID_RAW.isdigit() or not API_HASH or not BOT_TOKEN:
@@ -32,8 +33,9 @@ if not API_ID_RAW.isdigit() or not API_HASH or not BOT_TOKEN:
 
 API_ID = int(API_ID_RAW)
 
-STREAM_LINKS = {}
-LINK_TTL_SECONDS = 6 * 3600
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "streams_db.json")
+DB_LOCK = threading.Lock()
 
 web_app = Flask(__name__)
 
@@ -92,23 +94,42 @@ WATCH_HTML = """
 """
 
 
-def cleanup_expired_links():
-    now = time.time()
-    expired = [k for k, v in STREAM_LINKS.items() if now - v["created_at"] > LINK_TTL_SECONDS]
-    for k in expired:
-        STREAM_LINKS.pop(k, None)
+def load_links_db() -> dict:
+    with DB_LOCK:
+        if not os.path.exists(DB_PATH):
+            return {}
+        try:
+            with open(DB_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+
+def save_links_db(data: dict):
+    with DB_LOCK:
+        tmp_path = f"{DB_PATH}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, DB_PATH)
 
 
 def create_stream_token(url: str, filename: str) -> str:
-    cleanup_expired_links()
+    db = load_links_db()
     raw = f"{url}|{time.time()}|{os.urandom(8).hex()}"
     token = hashlib.sha256(raw.encode()).hexdigest()[:18]
-    STREAM_LINKS[token] = {
+    db[token] = {
         "url": url,
         "filename": filename,
         "created_at": time.time(),
     }
+    save_links_db(db)
     return token
+
+
+def get_link_item(token: str) -> dict | None:
+    db = load_links_db()
+    return db.get(token)
 
 
 def get_filename_from_url(url: str) -> str:
@@ -139,10 +160,9 @@ def home():
 
 @web_app.route("/watch/<token>")
 def watch_video(token: str):
-    cleanup_expired_links()
-    item = STREAM_LINKS.get(token)
+    item = get_link_item(token)
     if not item:
-        return "Stream link invalid ya expire ho chuka hai.", 404
+        return "Stream link nahi mila ya server reset ho chuka hai.", 404
 
     filename = item["filename"]
     stream_url = f"{BASE_URL}/stream/{token}/{filename}"
@@ -152,10 +172,9 @@ def watch_video(token: str):
 @web_app.route("/stream/<token>", methods=["GET", "HEAD"])
 @web_app.route("/stream/<token>/<path:subpath>", methods=["GET", "HEAD"])
 def stream_video(token: str, subpath: str = ""):
-    cleanup_expired_links()
-    item = STREAM_LINKS.get(token)
+    item = get_link_item(token)
     if not item:
-        return "Stream link invalid ya expire ho chuka hai.", 404
+        return "Stream link nahi mila ya server reset ho chuka hai.", 404
 
     target_url = item["url"]
     filename = item["filename"]
