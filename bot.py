@@ -63,20 +63,4 @@ def make_bar(pct: float) -> str:
     return "■" * filled + "□" * (10 - filled)
 
 
-def format_progress_text(title: str, current: int, total: int, start_ts: float) -> str:
-    pct = min(100.0, (current / total) * 100) if total > 0 else 0.0
-    elapsed = max(time.time() - start_ts, 0.1)
-    speed_kbps = (current / 1024) / elapsed
-    remaining_bytes = max(total - current, 0)
-    eta_sec = int(remaining_bytes / max(current / elapsed, 1))
-    mins, secs = divmod(eta_sec, 60)
-
-    cur_mb = current / (1024 ** 2)
-    tot_mb = total / (1024 ** 2)
-    bar = make_bar(pct)
-
-    return (
-        f"{title}\n\n"
-        f"`[{bar}]` **{pct:.2f}%**\n"
-        f"⇨ **{cur_mb:.1f} MB** of **{tot_mb:.1f} MB**\n"
-        f"⇨ **Speed
+def format_progress_text(title: str, current: int, total: int, start_ts:
