@@ -90,4 +90,70 @@ async def download_single_stream(session, url, file_path, total_size, status_msg
 
         with open(file_path, "wb", buffering=4 * 1024 * 1024) as f:
             async for chunk in resp.content.iter_chunked(4 * 1024 * 1024):
-                
+                if is_cancelled():
+                    raise TaskCancelled()
+                if not chunk:
+                    continue
+                f.write(chunk)
+                downloaded += len(chunk)
+                now = time.time()
+                if now - last_edit >= 6:
+                    last_edit = now
+                    elapsed = max(now - dl_start, 0.1)
+                    speed = format_size(int(downloaded / elapsed)) + "/s"
+                    if total_size > 0:
+                        pct = min((downloaded / total_size) * 100, 100.0)
+                        text = (
+                            f"⬇️ **Downloading (1x)...**\n"
+                            f"📄 `{filename}`\n"
+                            f"[{make_bar(pct)}] **{pct:.1f}%**\n"
+                            f"📦 {format_size(downloaded)} / {format_size(total_size)} | ⚡ {speed}"
+                        )
+                    else:
+                        text = (
+                            f"⬇️ **Downloading (1x)...**\n"
+                            f"📄 `{filename}`\n"
+                            f"📦 {format_size(downloaded)} downloaded | ⚡ {speed}"
+                        )
+                    try:
+                        await status_msg.edit_text(text, reply_markup=markup)
+                    except Exception:
+                        pass
+
+
+async def download_parallel(session, url, file_path, total_size, status_msg, filename, markup, is_cancelled, parts=4):
+    part_size = total_size // parts
+    ranges = []
+    for i in range(parts):
+        start = i * part_size
+        end = (total_size - 1) if i == parts - 1 else ((i + 1) * part_size - 1)
+        ranges.append((i, start, end))
+
+    part_files = [f"{file_path}.part{i}" for i in range(parts)]
+    downloaded_parts = [0] * parts
+    dl_start = time.time()
+    last_edit = 0.0
+    lock = asyncio.Lock()
+
+    async def fetch_part(idx, start, end, p_path):
+        headers = {"Range": f"bytes={start}-{end}"}
+        async with session.get(url, headers=headers) as resp:
+            if resp.status not in (200, 206):
+                raise RuntimeError(f"Part {idx} download fail (HTTP {resp.status}).")
+            with open(p_path, "wb", buffering=2 * 1024 * 1024) as pf:
+                async for chunk in resp.content.iter_chunked(2 * 1024 * 1024):
+                    if is_cancelled():
+                        raise TaskCancelled()
+                    if not chunk:
+                        continue
+                    pf.write(chunk)
+                    downloaded_parts[idx] += len(chunk)
+
+    async def progress_reporter():
+        nonlocal last_edit
+        while True:
+            await asyncio.sleep(6)
+            if is_cancelled():
+                return
+            async with lock
+    
