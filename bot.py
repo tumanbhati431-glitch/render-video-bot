@@ -1,6 +1,11 @@
+import asyncio
 import os
 import threading
 from flask import Flask
+
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
 from pyrogram import Client, filters
 
 API_ID = int(os.environ.get("API_ID", "0"))
@@ -38,4 +43,3 @@ async def handle_link(client, message):
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     app.run()
-    
