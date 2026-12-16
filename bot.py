@@ -163,5 +163,25 @@ async def handle_link(client, message):
         else:
             await client.send_document(
                 chat_id=message.chat.id,
-                document=file_path
-                
+                document=file_path,
+                caption=caption,
+                thumb=thumb,
+                progress=upload_progress,
+            )
+
+        await status_msg.delete()
+
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Error aaya: `{e}`")
+    finally:
+        if file_path and os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    threading.Thread(target=run_web, daemon=True).start()
+    app.run()
+            
