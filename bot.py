@@ -1,6 +1,10 @@
 import asyncio
 import os
+import re
 import threading
+import time
+from urllib.parse import unquote, urlparse
+import aiohttp
 from flask import Flask
 
 loop = asyncio.new_event_loop()
@@ -13,33 +17,91 @@ API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 PORT = int(os.environ.get("PORT", "10000"))
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+THUMB_PATH = os.path.join(BASE_DIR, "thumb.jpg")
+
 web_app = Flask(__name__)
+
 
 @web_app.route("/")
 def home():
     return "Bot is running", 200
 
+
 def run_web():
     web_app.run(host="0.0.0.0", port=PORT)
 
+
 app = Client("url_video_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
+
+
+def get_filename_from_url_or_header(url: str, content_disposition: str = "") -> str:
+    if content_disposition:
+        match = re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)\"?", content_disposition)
+        if match:
+            clean_name = os.path.basename(unquote(match.group(1)))
+            if clean_name:
+                return clean_name
+    parsed = urlparse(url)
+    name = os.path.basename(unquote(parsed.path))
+    return name if name else "video_file.mkv"
+
+
+def format_size(size_bytes: int) -> str:
+    if size_bytes >= 1024**3:
+        return f"{size_bytes / (1024**3):.2f} GB"
+    return f"{size_bytes / (1024**2):.1f} MB"
+
+
+def make_bar(percent: float) -> str:
+    filled = max(0, min(10, int(percent // 10)))
+    return "■" * filled + "□" * (10 - filled)
+
 
 @app.on_message(filters.command("start"))
 async def start_cmd(client, message):
-    await message.reply_text("डायरेक्ट फ़ाइल/वीडियो लिंक भेजें।")
+    user_name = message.from_user.first_name if message.from_user else "User"
+    welcome_text = (
+        f"👋 Namaste **{user_name}**!\n\n"
+        "🎬 **Welcome to URL to Video Bot!**\n"
+        "Mujhe koi bhi direct video link bhejein, main use download karke thumbnail ke saath Telegram par video file bhej dunga."
+    )
+    await message.reply_text(welcome_text)
+
 
 @app.on_message(filters.private & filters.text & ~filters.command("start"))
 async def handle_link(client, message):
     url = message.text.strip()
     if not url.startswith(("http://", "https://")):
-        await message.reply_text("कृपया मान्य http/https लिंक भेजें।")
+        await message.reply_text("Kirpya sahi http/https video link bhejein.")
         return
 
-    status_msg = await message.reply_text("लिंक प्रोसेस हो रहा है...")
-    # यहाँ लिंक से फ़ाइल डाउनलोड करने, प्रोग्रेस अपडेट करने
-    # और send_video / send_document से अपलोड करने का लॉजिक जोड़ें
-    await status_msg.edit_text(f"लिंक प्राप्त हुआ:\n{url}")
+    status_msg = await message.reply_text("⬇️ Video download shuru ho raha hai...")
+    file_path = None
 
-if __name__ == "__main__":
-    threading.Thread(target=run_web, daemon=True).start()
-    app.run()
+    try:
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    await status_msg.edit_text(f"❌ File download nahi ho saki (HTTP {resp.status}).")
+                    return
+
+                cd = resp.headers.get("Content-Disposition", "")
+                filename = get_filename_from_url_or_header(url, cd)
+                os.makedirs("downloads", exist_ok=True)
+                file_path = os.path.join("downloads", filename)
+
+                total_size = int(resp.headers.get("Content-Length", "0") or 0)
+                downloaded = 0
+                dl_start = time.time()
+                last_edit = 0.0
+
+                with open(file_path, "wb") as f:
+                    async for chunk in resp.content.iter_chunked(1024 * 512):
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        now = time
+                        
