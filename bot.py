@@ -14,12 +14,18 @@ asyncio.set_event_loop(loop)
 from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+logging.basicConfig(level=logging.INFO)
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
-API_ID = int(os.environ.get("API_ID", "0"))
-API_HASH = os.environ.get("API_HASH", "")
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+API_ID_RAW = os.environ.get("API_ID", "").strip()
+API_HASH = os.environ.get("API_HASH", "").strip()
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 PORT = int(os.environ.get("PORT", "10000"))
+
+if not API_ID_RAW.isdigit() or not API_HASH or not BOT_TOKEN:
+    raise RuntimeError("API_ID, API_HASH, ya BOT_TOKEN environment variables missing ya galat hain.")
+
+API_ID = int(API_ID_RAW)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 THUMB_PATH = os.path.join(BASE_DIR, "thumb.jpg")
@@ -239,5 +245,131 @@ async def handle_link(client, message):
     status_msg = await message.reply_text(
         "⬇️ Link check karke download shuru ho raha hai...",
         reply_markup=markup,
+    )
+    file_path = None
+
+    def is_cancelled() -> bool:
+        return ACTIVE_TASKS.get(task_id, {}).get("cancelled", False)
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=180)
+        connector = aiohttp.TCPConnector(limit=0, ttl_dns_cache=300)
+        headers = {"User-Agent": "Mozilla/5.0"}
+
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector, headers=headers) as session:
+            cd = ""
+            total_size = 0
+            accept_ranges = False
+
+            try:
+                async with session.head(url, allow_redirects=True) as h_resp:
+                    if h_resp.status == 200:
+                        cd = h_resp.headers.get("Content-Disposition", "")
+                        total_size = int(h_resp.headers.get("Content-Length", "0") or 0)
+                        accept_ranges = "bytes" in h_resp.headers.get("Accept-Ranges", "").lower()
+            except Exception:
+                pass
+
+            if total_size == 0:
+                async with session.get(url, allow_redirects=True) as g_resp:
+                    cd = cd or g_resp.headers.get("Content-Disposition", "")
+                    total_size = int(g_resp.headers.get("Content-Length", "0") or 0)
+                    accept_ranges = accept_ranges or ("bytes" in g_resp.headers.get("Accept-Ranges", "").lower())
+
+            filename = get_filename_from_url_or_header(url, cd)
+            os.makedirs("downloads", exist_ok=True)
+            file_path = os.path.join("downloads", filename)
+
+            if accept_ranges and total_size >= 10 * 1024 * 1024:
+                await download_parallel(
+                    session, url, file_path, total_size, status_msg, filename, markup, is_cancelled, parts=4
+                )
+            else:
+                await download_single_stream(
+                    session, url, file_path, total_size, status_msg, filename, markup, is_cancelled
+                )
+
+        if is_cancelled():
+            raise TaskCancelled()
+
+        await status_msg.edit_text(
+            f"⬆️ **Telegram par upload shuru ho raha hai...**\n📄 `{filename}`",
+            reply_markup=markup,
         )
-    
+
+        up_start = time.time()
+        up_last_edit = 0.0
+
+        async def upload_progress(current, total):
+            nonlocal up_last_edit
+            if is_cancelled():
+                raise TaskCancelled()
+            now = time.time()
+            if now - up_last_edit >= 6 and total > 0:
+                up_last_edit = now
+                pct = min((current / total) * 100, 100.0)
+                elapsed = max(now - up_start, 0.1)
+                speed = format_size(int(current / elapsed)) + "/s"
+                try:
+                    await status_msg.edit_text(
+                        f"⬆️ **Uploading Video...**\n"
+                        f"📄 `{filename}`\n"
+                        f"[{make_bar(pct)}] **{pct:.1f}%**\n"
+                        f"✅ Upload hua: **{format_size(current)}** / **{format_size(total)}**\n"
+                        f"⚡ Speed: {speed}",
+                        reply_markup=markup,
+                    )
+                except TaskCancelled:
+                    raise
+                except Exception:
+                    pass
+
+        thumb = THUMB_PATH if os.path.exists(THUMB_PATH) else None
+        caption = f"🎬 **{filename}**"
+
+        is_video = filename.lower().endswith((".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".ts"))
+        if is_video:
+            await client.send_video(
+                chat_id=message.chat.id,
+                video=file_path,
+                caption=caption,
+                thumb=thumb,
+                supports_streaming=True,
+                progress=upload_progress,
+            )
+        else:
+            await client.send_document(
+                chat_id=message.chat.id,
+                document=file_path,
+                caption=caption,
+                thumb=thumb,
+                progress=upload_progress,
+            )
+
+        await status_msg.delete()
+
+    except TaskCancelled:
+        try:
+            await status_msg.edit_text("🛑 **Process cancel kar diya gaya hai.**")
+        except Exception:
+            pass
+    except Exception as e:
+        try:
+            await status_msg.edit_text(f"❌ Error aaya: `{e}`")
+        except Exception:
+            pass
+    finally:
+        ACTIVE_TASKS.pop(task_id, None)
+        if file_path:
+            for p in [file_path] + [f"{file_path}.part{i}" for i in range(8)]:
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+
+
+if __name__ == "__main__":
+    threading.Thread(target=run_web, daemon=True).start()
+    app.run()
+        
