@@ -239,14 +239,5 @@ async def handle_link(client, message):
     status_msg = await message.reply_text(
         "⬇️ Link check karke download shuru ho raha hai...",
         reply_markup=markup,
-    )
-    file_path = None
-
-    def is_cancelled() -> bool:
-        return ACTIVE_TASKS.get(task_id, {}).get("cancelled", False)
-
-    try:
-        timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=180)
-        connector = aiohttp.TCPConnector(limit=0, ttl_dns_cache=300)
-        headers = {"User-Agent": "Mozilla/5.0
-                        
+        )
+    
