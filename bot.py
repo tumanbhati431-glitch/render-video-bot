@@ -103,5 +103,65 @@ async def handle_link(client, message):
                             continue
                         f.write(chunk)
                         downloaded += len(chunk)
-                        now = time
-                        
+                        now = time.time()
+                        if now - last_edit >= 3:
+                            last_edit = now
+                            elapsed = max(now - dl_start, 0.1)
+                            speed = format_size(int(downloaded / elapsed)) + "/s"
+                            if total_size > 0:
+                                pct = min((downloaded / total_size) * 100, 100.0)
+                                await status_msg.edit_text(
+                                    f"⬇️ **Downloading...**\n"
+                                    f"📄 `{filename}`\n"
+                                    f"[{make_bar(pct)}] **{pct:.1f}%**\n"
+                                    f"📦 {format_size(downloaded)} / {format_size(total_size)} | ⚡ {speed}"
+                                )
+                            else:
+                                await status_msg.edit_text(
+                                    f"⬇️ **Downloading...**\n"
+                                    f"📄 `{filename}`\n"
+                                    f"📦 {format_size(downloaded)} downloaded | ⚡ {speed}"
+                                )
+
+        await status_msg.edit_text(f"⬆️ **Telegram par upload shuru ho raha hai...**\n📄 `{filename}`")
+
+        up_start = time.time()
+        up_last_edit = 0.0
+
+        async def upload_progress(current, total):
+            nonlocal up_last_edit
+            now = time.time()
+            if now - up_last_edit >= 3 and total > 0:
+                up_last_edit = now
+                pct = min((current / total) * 100, 100.0)
+                elapsed = max(now - up_start, 0.1)
+                speed = format_size(int(current / elapsed)) + "/s"
+                try:
+                    await status_msg.edit_text(
+                        f"⬆️ **Uploading Video...**\n"
+                        f"📄 `{filename}`\n"
+                        f"[{make_bar(pct)}] **{pct:.1f}%**\n"
+                        f"✅ Upload hua: **{format_size(current)}** / **{format_size(total)}**\n"
+                        f"⚡ Speed: {speed}"
+                    )
+                except Exception:
+                    pass
+
+        thumb = THUMB_PATH if os.path.exists(THUMB_PATH) else None
+        caption = f"🎬 **{filename}**"
+
+        is_video = filename.lower().endswith((".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".ts"))
+        if is_video:
+            await client.send_video(
+                chat_id=message.chat.id,
+                video=file_path,
+                caption=caption,
+                thumb=thumb,
+                supports_streaming=True,
+                progress=upload_progress,
+            )
+        else:
+            await client.send_document(
+                chat_id=message.chat.id,
+                document=file_path
+                
