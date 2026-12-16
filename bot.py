@@ -110,4 +110,147 @@ def download_and_verify(url: str, output_path: str, progress_cb=None):
     headers = {"User-Agent": "Mozilla/5.0"}
     with requests.get(url, stream=True, timeout=60, headers=headers) as resp:
         resp.raise_for_status()
-        content_type = (resp.headers.get("Content-Type") or "").
+        content_type = (resp.headers.get("Content-Type") or "").lower()
+        if "text/html" in content_type or "text/plain" in content_type:
+            raise ValueError(f"Direct video file nahi mili (Content-Type: {content_type})")
+
+        total_size = int(resp.headers.get("Content-Length") or 0)
+
+        with open(output_path, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=CHUNK_SIZE):
+                if not chunk:
+                    continue
+                downloaded += len(chunk)
+                if downloaded > MAX_BYTES:
+                    raise ValueError("File size 2.5GB limit se zyada hai.")
+                sha256.update(chunk)
+                f.write(chunk)
+                if progress_cb and total_size > 0:
+                    progress_cb(downloaded, total_size)
+
+    if downloaded == 0:
+        raise ValueError("Downloaded file khali (0 bytes) hai.")
+
+    return downloaded, sha256.hexdigest()
+
+
+@app.on_message(filters.command("start") & filters.private)
+async def start_cmd(client, message):
+    await message.reply_text(
+        "Mujhe direct video download link bhejein (2.5GB tak).\n"
+        "• Main file download karke SHA-256 verify karunga aur thumbnail ke saath video bhejunga.\n"
+        "• Thumbnail ke liye `THUMB_URL`, `thumb.jpg`, ya kisi photo par reply karke `/setthumb` use karein."
+    )
+
+
+@app.on_message(filters.command("setthumb") & filters.private)
+async def set_thumb_cmd(client, message):
+    if not message.reply_to_message or not message.reply_to_message.photo:
+        await message.reply_text("Kisi photo ko reply karke `/setthumb` bhejein.")
+        return
+
+    try:
+        await message.reply_to_message.download(file_name=DEFAULT_THUMB_FILE)
+        await message.reply_text("✅ Thumbnail update ho gaya!")
+    except Exception as e:
+        await message.reply_text(f"❌ Thumbnail save nahi ho saka: {str(e)[:150]}")
+
+
+@app.on_message(filters.text & filters.private)
+async def handle_link(client, message):
+    url = message.text.strip()
+    if not url.startswith(("http://", "https://")):
+        return
+
+    status = await message.reply_text("🔍 Link se file download aur verify ho rahi hai...")
+    file_path = f"verified_{message.chat.id}_{message.id}.mp4"
+    temp_thumb = f"thumb_{message.chat.id}_{message.id}.jpg"
+    main_loop = asyncio.get_running_loop()
+
+    dl_start = time.time()
+    dl_last_edit = 0.0
+    dl_last_pct = -1.0
+
+    def dl_progress_sync(current, total):
+        nonlocal dl_last_edit, dl_last_pct
+        now = time.time()
+        pct = (current / total) * 100
+        if (now - dl_last_edit < 8 and pct - dl_last_pct < 10) and pct < 100:
+            return
+        dl_last_edit = now
+        dl_last_pct = pct
+        text = format_progress_text("⬇️ **Downloading & Verifying...**", current, total, dl_start)
+        asyncio.run_coroutine_threadsafe(safe_edit(status, text), main_loop)
+
+    try:
+        total_bytes, file_hash = await asyncio.to_thread(
+            download_and_verify, url, file_path, dl_progress_sync
+        )
+        size_gb = total_bytes / (1024 ** 3)
+        thumb_to_use = await asyncio.to_thread(prepare_thumbnail, temp_thumb)
+
+        await safe_edit(
+            status,
+            f"✅ File verify ho gayi ({size_gb:.2f} GB). Telegram par upload shuru ho raha hai...",
+        )
+
+        ul_start = time.time()
+        ul_last_edit = 0.0
+        ul_last_pct = -1.0
+
+        async def upload_progress(current, total):
+            nonlocal ul_last_edit, ul_last_pct
+            if total <= 0:
+                return
+            now = time.time()
+            pct = (current / total) * 100
+
+            if (now - ul_last_edit < 8 and pct - ul_last_pct < 8) and pct < 100:
+                return
+
+            ul_last_edit = now
+            ul_last_pct = pct
+
+            text = format_progress_text("📤 **Uploading...**", current, total, ul_start)
+            await safe_edit(status, text)
+
+        caption = (
+            f"🎬 **Verified Video File**\n"
+            f"📦 **Size:** {total_bytes:,} bytes ({size_gb:.2f} GB)\n"
+            f"🔐 **SHA-256:** `{file_hash[:16]}...`"
+        )
+
+        await client.send_video(
+            chat_id=message.chat.id,
+            video=file_path,
+            thumb=thumb_to_use,
+            caption=caption,
+            supports_streaming=True,
+            progress=upload_progress,
+        )
+
+        try:
+            await status.delete()
+        except Exception:
+            pass
+
+    except Exception as e:
+        await safe_edit(status, f"❌ Verification/Upload failed: {str(e)[:200]}")
+
+    finally:
+        for path in (file_path, temp_thumb):
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+
+
+def main():
+    threading.Thread(target=run_web, daemon=True).start()
+    app.run()
+
+
+if __name__ == "__main__":
+    main()
+    
