@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import re
 import threading
@@ -11,6 +12,9 @@ loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
 from pyrogram import Client, filters
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
 API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
@@ -22,6 +26,9 @@ THUMB_PATH = os.path.join(BASE_DIR, "thumb.jpg")
 
 web_app = Flask(__name__)
 
+# Har active task ke liye cancel flag store karne ke liye dictionary
+ACTIVE_TASKS = {}
+
 
 @web_app.route("/")
 def home():
@@ -29,10 +36,22 @@ def home():
 
 
 def run_web():
-    web_app.run(host="0.0.0.0", port=PORT)
+    web_app.run(host="0.0.0.0", port=PORT, threaded=True)
 
 
-app = Client("url_video_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN)
+app = Client(
+    "url_video_bot",
+    api_id=API_ID,
+    api_hash=API_HASH,
+    bot_token=BOT_TOKEN,
+    workers=8,
+)
+
+
+def get_cancel_markup(task_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("❌ Cancel", callback_data=f"cancel:{task_id}")]]
+    )
 
 
 def get_filename_from_url_or_header(url: str, content_disposition: str = "") -> str:
@@ -58,6 +77,10 @@ def make_bar(percent: float) -> str:
     return "■" * filled + "□" * (10 - filled)
 
 
+class TaskCancelled(Exception):
+    pass
+
+
 @app.on_message(filters.command("start"))
 async def start_cmd(client, message):
     user_name = message.from_user.first_name if message.from_user else "User"
@@ -69,6 +92,16 @@ async def start_cmd(client, message):
     await message.reply_text(welcome_text)
 
 
+@app.on_callback_query(filters.regex(r"^cancel:(.+)$"))
+async def cancel_callback(client, callback_query):
+    task_id = callback_query.matches[0].group(1)
+    if task_id in ACTIVE_TASKS:
+        ACTIVE_TASKS[task_id]["cancelled"] = True
+        await callback_query.answer("Process cancel kiya ja raha hai...", show_alert=False)
+    else:
+        await callback_query.answer("Yeh process pehle hi khatam ya cancel ho chuka hai.", show_alert=True)
+
+
 @app.on_message(filters.private & filters.text & ~filters.command("start"))
 async def handle_link(client, message):
     url = message.text.strip()
@@ -76,12 +109,25 @@ async def handle_link(client, message):
         await message.reply_text("Kirpya sahi http/https video link bhejein.")
         return
 
-    status_msg = await message.reply_text("⬇️ Video download shuru ho raha hai...")
+    task_id = f"{message.chat.id}_{message.id}"
+    ACTIVE_TASKS[task_id] = {"cancelled": False}
+    markup = get_cancel_markup(task_id)
+
+    status_msg = await message.reply_text(
+        "⬇️ Video download shuru ho raha hai...",
+        reply_markup=markup,
+    )
     file_path = None
 
+    def is_cancelled() -> bool:
+        return ACTIVE_TASKS.get(task_id, {}).get("cancelled", False)
+
     try:
-        timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=180)
+        connector = aiohttp.TCPConnector(limit=0, ttl_dns_cache=300)
+        headers = {"User-Agent": "Mozilla/5.0"}
+
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector, headers=headers) as session:
             async with session.get(url) as resp:
                 if resp.status != 200:
                     await status_msg.edit_text(f"❌ File download nahi ho saki (HTTP {resp.status}).")
@@ -97,41 +143,55 @@ async def handle_link(client, message):
                 dl_start = time.time()
                 last_edit = 0.0
 
-                with open(file_path, "wb") as f:
-                    async for chunk in resp.content.iter_chunked(1024 * 512):
+                with open(file_path, "wb", buffering=4 * 1024 * 1024) as f:
+                    async for chunk in resp.content.iter_chunked(4 * 1024 * 1024):
+                        if is_cancelled():
+                            raise TaskCancelled()
                         if not chunk:
                             continue
                         f.write(chunk)
                         downloaded += len(chunk)
                         now = time.time()
-                        if now - last_edit >= 3:
+                        if now - last_edit >= 8:
                             last_edit = now
                             elapsed = max(now - dl_start, 0.1)
                             speed = format_size(int(downloaded / elapsed)) + "/s"
                             if total_size > 0:
                                 pct = min((downloaded / total_size) * 100, 100.0)
-                                await status_msg.edit_text(
+                                text = (
                                     f"⬇️ **Downloading...**\n"
                                     f"📄 `{filename}`\n"
                                     f"[{make_bar(pct)}] **{pct:.1f}%**\n"
                                     f"📦 {format_size(downloaded)} / {format_size(total_size)} | ⚡ {speed}"
                                 )
                             else:
-                                await status_msg.edit_text(
+                                text = (
                                     f"⬇️ **Downloading...**\n"
                                     f"📄 `{filename}`\n"
                                     f"📦 {format_size(downloaded)} downloaded | ⚡ {speed}"
                                 )
+                            try:
+                                await status_msg.edit_text(text, reply_markup=markup)
+                            except Exception:
+                                pass
 
-        await status_msg.edit_text(f"⬆️ **Telegram par upload shuru ho raha hai...**\n📄 `{filename}`")
+        if is_cancelled():
+            raise TaskCancelled()
+
+        await status_msg.edit_text(
+            f"⬆️ **Telegram par upload shuru ho raha hai...**\n📄 `{filename}`",
+            reply_markup=markup,
+        )
 
         up_start = time.time()
         up_last_edit = 0.0
 
         async def upload_progress(current, total):
             nonlocal up_last_edit
+            if is_cancelled():
+                raise TaskCancelled()
             now = time.time()
-            if now - up_last_edit >= 3 and total > 0:
+            if now - up_last_edit >= 8 and total > 0:
                 up_last_edit = now
                 pct = min((current / total) * 100, 100.0)
                 elapsed = max(now - up_start, 0.1)
@@ -142,8 +202,11 @@ async def handle_link(client, message):
                         f"📄 `{filename}`\n"
                         f"[{make_bar(pct)}] **{pct:.1f}%**\n"
                         f"✅ Upload hua: **{format_size(current)}** / **{format_size(total)}**\n"
-                        f"⚡ Speed: {speed}"
+                        f"⚡ Speed: {speed}",
+                        reply_markup=markup,
                     )
+                except TaskCancelled:
+                    raise
                 except Exception:
                     pass
 
@@ -171,9 +234,18 @@ async def handle_link(client, message):
 
         await status_msg.delete()
 
+    except TaskCancelled:
+        try:
+            await status_msg.edit_text("🛑 **Process cancel kar diya gaya hai.**")
+        except Exception:
+            pass
     except Exception as e:
-        await status_msg.edit_text(f"❌ Error aaya: `{e}`")
+        try:
+            await status_msg.edit_text(f"❌ Error aaya: `{e}`")
+        except Exception:
+            pass
     finally:
+        ACTIVE_TASKS.pop(task_id, None)
         if file_path and os.path.exists(file_path):
             try:
                 os.remove(file_path)
@@ -184,4 +256,4 @@ async def handle_link(client, message):
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     app.run()
-            
+                    
