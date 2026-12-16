@@ -14,6 +14,11 @@ asyncio.set_event_loop(loop)
 from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
@@ -50,6 +55,31 @@ app = Client(
     bot_token=BOT_TOKEN,
     workers=8,
 )
+
+
+def prepare_thumbnail(out_dir: str) -> str | None:
+    if not os.path.exists(THUMB_PATH):
+        logging.warning("thumb.jpg nahi mili: %s", THUMB_PATH)
+        return None
+
+    if Image is None:
+        return THUMB_PATH
+
+    os.makedirs(out_dir, exist_ok=True)
+    temp_thumb = os.path.join(out_dir, f"thumb_{threading.get_ident()}_{int(time.time() * 1000)}.jpg")
+    try:
+        with Image.open(THUMB_PATH) as img:
+            img = img.convert("RGB")
+            img.thumbnail((320, 320))
+            quality = 85
+            img.save(temp_thumb, "JPEG", quality=quality, optimize=True)
+            while os.path.getsize(temp_thumb) > 195 * 1024 and quality > 35:
+                quality -= 10
+                img.save(temp_thumb, "JPEG", quality=quality, optimize=True)
+        return temp_thumb
+    except Exception as e:
+        logging.warning("Thumbnail process karne mein error: %s", e)
+        return THUMB_PATH
 
 
 def get_cancel_markup(task_id: str) -> InlineKeyboardMarkup:
@@ -247,6 +277,7 @@ async def handle_link(client, message):
         reply_markup=markup,
     )
     file_path = None
+    active_thumb = None
 
     def is_cancelled() -> bool:
         return ACTIVE_TASKS.get(task_id, {}).get("cancelled", False)
@@ -324,7 +355,7 @@ async def handle_link(client, message):
                 except Exception:
                     pass
 
-        thumb = THUMB_PATH if os.path.exists(THUMB_PATH) else None
+        active_thumb = prepare_thumbnail("downloads")
         caption = f"🎬 **{filename}**"
 
         is_video = filename.lower().endswith((".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".ts"))
@@ -333,7 +364,7 @@ async def handle_link(client, message):
                 chat_id=message.chat.id,
                 video=file_path,
                 caption=caption,
-                thumb=thumb,
+                thumb=active_thumb,
                 supports_streaming=True,
                 progress=upload_progress,
             )
@@ -342,7 +373,7 @@ async def handle_link(client, message):
                 chat_id=message.chat.id,
                 document=file_path,
                 caption=caption,
-                thumb=thumb,
+                thumb=active_thumb,
                 progress=upload_progress,
             )
 
@@ -360,6 +391,11 @@ async def handle_link(client, message):
             pass
     finally:
         ACTIVE_TASKS.pop(task_id, None)
+        if active_thumb and active_thumb != THUMB_PATH and os.path.exists(active_thumb):
+            try:
+                os.remove(active_thumb)
+            except Exception:
+                pass
         if file_path:
             for p in [file_path] + [f"{file_path}.part{i}" for i in range(8)]:
                 if os.path.exists(p):
@@ -372,4 +408,4 @@ async def handle_link(client, message):
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     app.run()
-        
+    
