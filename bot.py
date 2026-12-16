@@ -13,15 +13,15 @@ from pyrogram import Client, filters
 
 API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+STRING_SESSION = os.environ.get("STRING_SESSION", "").strip()
 THUMB_URL = os.environ.get("THUMB_URL", "").strip()
-MAX_BYTES = 2 * 1024 ** 3  # 2 GB limit (standard Telegram Bot API limit)
+MAX_BYTES = 3 * 1024 ** 3  # 3 GB limit (requires Telegram Premium user session)
 
 app = Client(
     name="verified_video_bot",
     api_id=API_ID,
     api_hash=API_HASH,
-    bot_token=BOT_TOKEN,
+    session_string=STRING_SESSION,
     in_memory=True,
 )
 
@@ -88,7 +88,7 @@ def download_and_verify(url: str, output_path: str):
                     continue
                 downloaded += len(chunk)
                 if downloaded > MAX_BYTES:
-                    raise ValueError("File size 2GB bot limit se zyada hai.")
+                    raise ValueError("File size 3GB limit se zyada hai.")
                 sha256.update(chunk)
                 f.write(chunk)
 
@@ -102,7 +102,7 @@ def download_and_verify(url: str, output_path: str):
 async def start_cmd(client, message):
     await message.reply_text(
         "Mujhe direct video download link bhejein. "
-        "Main file download karke uska size aur SHA-256 verify karunga, phir thumbnail ke saath Telegram par video bhejunga (2GB tak)."
+        "Main file download karke uska size aur SHA-256 verify karunga, phir thumbnail ke saath Telegram par video bhejunga (3GB tak)."
     )
 
 
@@ -115,7 +115,6 @@ async def handle_link(client, message):
     status = await message.reply_text("🔍 Link se file download aur verify ho rahi hai...")
     file_path = f"verified_{message.chat.id}_{message.id}.mp4"
     temp_thumb = f"thumb_{message.chat.id}_{message.id}.jpg"
-    thumb_to_use = None
 
     try:
         total_bytes, file_hash = download_and_verify(url, file_path)
